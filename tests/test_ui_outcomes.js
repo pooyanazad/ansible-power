@@ -140,5 +140,41 @@ async function check() {
         assert.equal(elements['job-cancel'].hidden, true);
     }
 
+    // Finalization storage failures surface #job-storage-error and error toast, never success.
+    assert.equal(context.jobPresentation({state: 'succeeded', finalization_error: 'Disk full'}).toast, 'error');
+    const finElements = {};
+    for (const id of ['job-state', 'job-started', 'job-finished', 'job-duration', 'job-exit', 'job-output', 'job-review', 'job-storage-error']) {
+        finElements[id] = {};
+    }
+    finElements['job-detail'] = {dataset: {statusUrl: '/jobs/fin/status'}};
+    finElements['job-cancel'] = {querySelector: () => ({}), addEventListener: () => {}};
+    let finInit;
+    const finMessages = [];
+    const finPage = {
+        document: {
+            addEventListener: (event, handler) => { finInit = handler; },
+            getElementById: id => finElements[id] || null,
+            querySelector: () => null, querySelectorAll: () => [],
+            documentElement: {classList: {contains: () => false}}
+        },
+        fetch: async () => ({ok: true, json: async () => ({
+            state: 'uncertain', playbook: 'test.yml', exit_code: 0,
+            started_at: 'start', finished_at: 'end', duration: 0.5,
+            needs_review: true, finalization_error: 'Storage disk is full',
+            output: 'ok=1\n\n[FINALIZATION FAILED] Storage disk is full'
+        })}),
+        setTimeout: () => {}
+    };
+    finPage.window = finPage;
+    vm.createContext(finPage);
+    vm.runInContext(source, finPage);
+    finPage.showToast = (message, type) => finMessages.push({message, type});
+    finInit();
+    await new Promise(setImmediate);
+    assert.equal(finElements['job-storage-error'].hidden, false);
+    assert.equal(finElements['job-storage-error'].textContent, 'Storage disk is full');
+    assert.equal(finMessages[0].type, 'error');
+    assert.equal(finElements['job-review'].hidden, false);
+
 }
 check().catch(error => { console.error(error); process.exitCode = 1; });

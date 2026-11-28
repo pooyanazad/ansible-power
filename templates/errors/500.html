@@ -6,7 +6,7 @@
 <section class="panel empty-state error-page">
     <p class="error-code">500</p>
     <h1>Something went wrong</h1>
-    <p>An unexpected server error occurred. Try again later.</p>
+    <p>{{ error_message or 'An unexpected server error occurred. Try again later.' }}</p>
     <a class="btn btn-primary" href="{{ url_for('main.homepage') }}">Back to playbooks</a>
 </section>
 {% endblock %}

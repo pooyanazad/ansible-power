@@ -320,3 +320,174 @@ def test_history_roundtrip_keeps_outcomes_and_legacy_nulls(flask_client, format)
         assert current[key] == value
     for key in ("state", "exit_code", "duration", "started_at", "finished_at"):
         assert legacy[key] is None
+
+
+def test_enqueue_fails_closed_when_job_storage_cannot_be_reserved(flask_client, patched_paths):
+    import errno
+    import sqlite3
+
+    db_file = Path(utils.get_history_db_file())
+    # Force DB lock at submission.
+    jobs.recent()
+    lock_conn = sqlite3.connect(str(db_file))
+    lock_conn.execute("BEGIN EXCLUSIVE")
+    try:
+        real_connect = sqlite3.connect
+        with patch("jobs.sqlite3.connect", side_effect=lambda p, *a, **kw: real_connect(p, *a, **{**kw, "timeout": 0.05})):
+            resp = flask_client.post("/run_playbook", data={"playbook": "sample.yml", "execution_mode": "local"})
+        assert resp.status_code == 500
+        assert "locked" in resp.json["error"].lower()
+    finally:
+        lock_conn.rollback()
+        lock_conn.close()
+
+    # Force disk-full during pre-execution log/state reservation; DB transaction must roll back.
+    with patch("jobs.reserve_storage", side_effect=utils.StorageError("Storage disk is full")), \
+         patch("worker.run_command") as execute:
+        resp = flask_client.post("/run_playbook", data={"playbook": "sample.yml", "execution_mode": "local"})
+    assert resp.status_code == 500
+    assert "full" in resp.json["error"].lower()
+    execute.assert_not_called()
+    assert jobs.recent() == []
+    assert utils.load_history() == []
+
+    # Force read-only database permissions at submission.
+    db_file.chmod(0o444)
+    try:
+        resp = flask_client.post("/run_playbook", data={"playbook": "sample.yml", "execution_mode": "local"})
+        assert resp.status_code == 500
+        assert "error" in resp.json
+    finally:
+        db_file.chmod(0o644)
+
+    # Also test OS-level ENOSPC during reserve_storage directly.
+    with patch("jobs.os.open", side_effect=OSError(errno.ENOSPC, "No space left on device")):
+        with pytest.raises(utils.StorageError, match="full"):
+            jobs.reserve_storage(str(db_file), "test-job")
+
+
+def test_worker_blocks_before_launch_if_reserved_log_storage_fails(flask_client, patched_paths):
+    resp = flask_client.post("/run_playbook", data={"playbook": "sample.yml", "execution_mode": "local"})
+    assert resp.status_code == 202
+    job_id = resp.json["job_id"]
+    logs_dir = Path(utils.get_history_db_file() + ".logs")
+    for item in logs_dir.iterdir():
+        item.unlink()
+    logs_dir.chmod(0o555)
+    try:
+        with patch("worker.run_command") as execute:
+            assert worker.run_one(utils.get_history_db_file(), "ansible-playbook")
+        execute.assert_not_called()
+        result = flask_client.get(f"/jobs/{job_id}/status").json
+        assert result["state"] == "blocked"
+        assert "permission" in result["output"].lower() or "storage" in result["output"].lower()
+    finally:
+        logs_dir.chmod(0o700)
+
+
+@pytest.mark.parametrize("failure_mode", ["readonly_db", "locked_db", "disk_full"])
+def test_finalization_failure_is_surfaced_without_encouraging_another_launch(flask_client, patched_paths, failure_mode):
+    import errno
+    import sqlite3
+
+    resp = flask_client.post("/run_playbook", data={"playbook": "sample.yml", "execution_mode": "local"})
+    assert resp.status_code == 202
+    job_id = resp.json["job_id"]
+    db_file = Path(utils.get_history_db_file())
+    real_finish = jobs.finish
+    lock_conn = None
+
+    def run_and_fail_finish(cmd, descriptors, timeout, **kwargs):
+        nonlocal lock_conn
+        if failure_mode == "readonly_db":
+            db_file.chmod(0o444)
+        elif failure_mode == "locked_db":
+            lock_conn = sqlite3.connect(str(db_file))
+            lock_conn.execute("BEGIN EXCLUSIVE")
+        return "succeeded", "PLAY RECAP\nlocalhost : ok=1", 0
+
+    try:
+        with patch("worker.run_command", side_effect=run_and_fail_finish):
+            if failure_mode == "disk_full":
+                with patch("jobs.finish", side_effect=utils.StorageError("Could not save final result: Storage disk is full.")):
+                    worker.run_one(str(db_file), "ansible-playbook")
+            elif failure_mode == "locked_db":
+                real_connect = sqlite3.connect
+                with patch("jobs.sqlite3.connect", side_effect=lambda p, *a, **kw: real_connect(p, *a, **{**kw, "timeout": 0.05})):
+                    worker.run_one(str(db_file), "ansible-playbook")
+            else:
+                worker.run_one(str(db_file), "ansible-playbook")
+
+        if failure_mode == "locked_db" and lock_conn is not None:
+            # While still locked, status/page queries fail closed instead of pretending 404 or empty.
+            real_connect = sqlite3.connect
+            with patch("jobs.sqlite3.connect", side_effect=lambda p, *a, **kw: real_connect(p, *a, **{**kw, "timeout": 0.05})):
+                assert flask_client.get(f"/jobs/{job_id}/status").status_code == 500
+                assert flask_client.get("/").status_code == 500
+            lock_conn.rollback()
+            lock_conn.close()
+            lock_conn = None
+
+        status_resp = flask_client.get(f"/jobs/{job_id}/status")
+        assert status_resp.status_code == 200
+        status = status_resp.json
+        assert status["state"] == "uncertain"
+        assert status["needs_review"] is True
+        assert status["finalization_error"]
+        assert "PLAY RECAP" in status["output"]
+        assert "FINALIZATION FAILED" in status["output"]
+
+        detail_html = flask_client.get(f"/jobs/{job_id}").text
+        assert 'id="job-storage-error"' in detail_html
+        assert 'badge-success' not in detail_html
+        assert 'Uncertain' in detail_html
+
+        home_html = flask_client.get("/").text
+        assert 'badge-success' not in home_html
+        assert 'Uncertain' in home_html
+
+        # Submitting the same target must NOT enqueue/launch another run while unreviewed.
+        relaunch = flask_client.post("/run_playbook", data={"playbook": "sample.yml", "execution_mode": "local"},
+                                    headers={"Idempotency-Key": "second-attempt"})
+        if failure_mode == "readonly_db":
+            assert relaunch.status_code == 500
+            assert "error" in relaunch.json
+        else:
+            assert relaunch.status_code == 202
+            assert relaunch.json["job_id"] == job_id
+            assert relaunch.json["duplicate"] is True
+            assert relaunch.json["state"] == "uncertain"
+
+        if failure_mode == "readonly_db":
+            ack_fail = flask_client.post(f"/jobs/{job_id}/acknowledge", data={"hosts_checked": "yes"})
+            assert ack_fail.status_code == 500
+            db_file.chmod(0o644)
+
+        # After storage is repaired, acknowledgment reconciles the run and records history cleanly.
+        ack_ok = flask_client.post(f"/jobs/{job_id}/acknowledge", data={"hosts_checked": "yes"})
+        assert ack_ok.status_code == 302
+        final = flask_client.get(f"/jobs/{job_id}/status").json
+        assert final["state"] == "uncertain"
+        assert final["needs_review"] is False
+        assert utils.load_history()[0]["state"] == "uncertain"
+    finally:
+        if lock_conn is not None:
+            lock_conn.rollback()
+            lock_conn.close()
+        if db_file.exists():
+            db_file.chmod(0o644)
+
+
+def test_real_0_byte_reserved_finalization_file_overwrite_works(tmp_path):
+    """Reserved .finalization.json uses in-place overwrite without extending file length."""
+    db_file = str(tmp_path / "jobs.db")
+    jobs.reserve_storage(db_file, "abc123")
+    state_path = Path(jobs.finalization_path(db_file, "abc123"))
+    assert state_path.stat().st_size == jobs.RESERVE_STATE_BYTES
+    jobs.record_finalization_failure(db_file, "abc123", "succeeded", 0, "ok=1\n" * 500, "Storage disk is full")
+    assert state_path.stat().st_size == jobs.RESERVE_STATE_BYTES
+    marker = jobs.read_finalization_failure(db_file, "abc123")
+    assert marker["observed_state"] == "succeeded"
+    assert marker["exit_code"] == 0
+    assert "Storage disk is full" in marker["error"]
+

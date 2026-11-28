@@ -29,6 +29,8 @@
         </div>
     </form>
 
+    <div id="job-storage-error" class="notice notice-danger" role="alert" {% if not job.finalization_error %}hidden{% endif %}>{{ job.finalization_error or '' }}</div>
+
     <form id="job-review" class="notice notice-warning stack" method="post" action="{{ url_for('main.acknowledge_job', job_id=job.id) }}" {% if not job.needs_review %}hidden{% endif %}>
         <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
         <p>The run was interrupted or its result is uncertain. Check the affected hosts before starting another run.</p>

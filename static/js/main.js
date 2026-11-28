@@ -49,7 +49,7 @@ function jobPresentation(job) {
     };
     const [label, tone] = outcomes[job.state] || ['Unknown', 'secondary'];
     return {label, tone, active: job.state === 'queued' || job.state === 'running',
-            toast: job.state === 'succeeded' ? 'success' : (tone === 'danger' ? 'error' : 'info')};
+            toast: job.finalization_error ? 'error' : (job.state === 'succeeded' ? 'success' : (tone === 'danger' ? 'error' : 'info'))};
 }
 
 // Keep retries attached to one durable job, including history re-runs.
@@ -173,8 +173,9 @@ document.addEventListener("DOMContentLoaded", function(){
         const poll = async () => {
             try {
                 const response = await fetch(jobDetail.dataset.statusUrl, {headers: {'Accept': 'application/json'}});
-                if (!response.ok) throw new Error('Could not read run status. Refresh to try again.');
-                const job = await response.json();
+                const payload = await response.json().catch(() => ({}));
+                if (!response.ok) throw new Error(payload.error || 'Could not read run status. Refresh to try again.');
+                const job = payload;
                 const view = jobPresentation(job);
                 const badge = document.getElementById('job-state');
                 badge.textContent = view.label;
@@ -187,6 +188,11 @@ document.addEventListener("DOMContentLoaded", function(){
                 document.getElementById('job-exit').textContent = job.exit_code == null ? 'Unknown' : job.exit_code;
                 const emptyOutput = view.active ? (job.state === 'running' ? 'Playbook is running…' : 'Waiting for the runner…') : 'No output recorded.';
                 document.getElementById('job-output').innerHTML = colorizeAnsibleOutput(job.output || emptyOutput);
+                const storageError = document.getElementById('job-storage-error');
+                if (storageError) {
+                    storageError.hidden = !job.finalization_error;
+                    storageError.textContent = job.finalization_error || '';
+                }
                 document.getElementById('job-review').hidden = !job.needs_review;
                 cancelForm.hidden = !view.active;
                 if (repair) repair.hidden = job.state !== 'blocked';
@@ -386,15 +392,16 @@ document.addEventListener("DOMContentLoaded", function(){
                 method: "POST",
                 headers: {"X-CSRFToken": csrfToken}
             })
-            .then(r => r.json())
-            .then(data => {
-                if(data.status === "ok") {
+            .then(async r => ({ok: r.ok, data: await r.json().catch(() => ({}))}))
+            .then(({ok, data}) => {
+                if (ok && data.status === "ok") {
                     showToast(data.message || "History cleared.", "success");
                     setTimeout(() => location.reload(), 1000);
-                } else if(data.error) {
-                    showToast(data.error, "error");
+                } else {
+                    showToast(data.error || "Could not clear history.", "error");
                 }
-            });
+            })
+            .catch(() => showToast("Could not connect to server while clearing history.", "error"));
         });
     }
 
@@ -428,9 +435,9 @@ document.addEventListener("DOMContentLoaded", function(){
                 },
                 body: "playbooks_dir=" + encodeURIComponent(playbooksDir)
             })
-            .then(r => r.json())
-            .then(data => {
-                if(data.status === "ok") {
+            .then(async r => ({ok: r.ok, data: await r.json().catch(() => ({}))}))
+            .then(({ok, data}) => {
+                if (ok && data.status === "ok") {
                     // On the index page, reload so the playbook list appears
                     if(window.location.pathname === "/" || window.location.pathname === "") {
                         window.location.reload();
@@ -480,12 +487,12 @@ document.addEventListener("DOMContentLoaded", function(){
                 },
                 body: "hosts_file=" + encodeURIComponent(hostsFile)
             })
-            .then(r => r.json())
-            .then(data => {
-                if(data.status === "ok") {
+            .then(async r => ({ok: r.ok, data: await r.json().catch(() => ({}))}))
+            .then(({ok, data}) => {
+                if (ok && data.status === "ok") {
                     showToast(data.message, "success");
                 } else {
-                    showToast(data.error, "error");
+                    showToast(data.error || "Error updating inventory path.", "error");
                 }
             })
             .catch(err => {
@@ -629,16 +636,16 @@ document.addEventListener("DOMContentLoaded", function(){
                 method: 'POST',
                 headers: {'X-CSRFToken': csrfToken}
             })
-            .then(function(res) { return res.json(); })
-            .then(function(data) {
-                if (data.status === 'ok') {
+            .then(async function(res) { return {ok: res.ok, data: await res.json().catch(function() { return {}; })}; })
+            .then(function(result) {
+                if (result.ok && result.data.status === 'ok') {
                     showToast('History entry deleted.', 'success');
                     // Remove the row from the DOM without a full page reload
                     var row = btn.closest('tr');
                     if (row) row.remove();
                     renderHistoryPage();
                 } else {
-                    showToast(data.error || 'Could not delete entry.', 'error');
+                    showToast(result.data.error || 'Could not delete entry.', 'error');
                     btn.disabled = false;
                 }
             })

@@ -8,6 +8,8 @@
     <p>Manage inventory, paths, system metrics, and saved run history.</p>
 </header>
 
+{% if config_error %}<p class="notice notice-danger" role="alert">{{ config_error }}</p>{% endif %}
+
 <div class="settings-layout">
     <nav id="settings-sections" class="section-nav" aria-label="Settings sections">
         <a href="#tab-hosts">Inventory</a>

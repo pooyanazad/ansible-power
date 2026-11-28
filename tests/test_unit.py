@@ -157,10 +157,11 @@ class TestConfigAndHistory(unittest.TestCase):
         history_data = [{"action": "save", "playbook": "fail.yml"}]
 
         with self.assertLogs("ansiblePower", level="ERROR") as cm:
-            save_history(history_data)
+            with self.assertRaises(utils.StorageError):
+                save_history(history_data)
 
         self.assertTrue(
-            any("Error saving history to SQLite:" in message for message in cm.output)
+            any("Disk full" in message for message in cm.output)
         )
 
 
@@ -1540,6 +1541,209 @@ class TestErrorHandlers(unittest.TestCase):
             data = response.get_json()
             self.assertIn("error", data)
             self.assertIn("5MB", data["error"])
+
+
+class TestStorageFailurePropagation(unittest.TestCase):
+    """Task 08 — storage failures propagate and never report success or empty history."""
+
+    def setUp(self):
+        import errno
+        import shutil
+        import sqlite3
+        import tempfile
+
+        self.errno = errno
+        self.shutil = shutil
+        self.sqlite3 = sqlite3
+        self.app = ansiblePower.app
+        self.app.config["TESTING"] = True
+        self.app.config["WTF_CSRF_ENABLED"] = False
+        self.client = self.app.test_client()
+        with self.client.session_transaction() as login_session:
+            login_session["auth_token"] = auth.start_session(
+                ansiblePower.app.config["AUTH_DATABASE"], 1800)
+
+        self._tmp = tempfile.mkdtemp(prefix="ap_t08_storage_")
+        self._data_dir = os.path.join(self._tmp, "data")
+        os.makedirs(self._data_dir)
+        self._config_file = os.path.join(self._data_dir, "config.json")
+        self._history_file = os.path.join(self._data_dir, "history.json")
+        self._playbooks_dir = os.path.join(ansiblePower.BASE_DIR, "playbooks")
+        with open(self._config_file, "w") as fh:
+            json.dump({
+                "playbooks_dir": self._playbooks_dir,
+                "hosts_file": utils.HOSTS_FILE,
+            }, fh)
+
+        self._config_patcher = patch("utils.CONFIG_FILE", self._config_file)
+        self._history_patcher = patch("utils.HISTORY_FILE", self._history_file)
+        self._limiter_patcher = patch("ansiblePower.limiter.enabled", False)
+        self._config_patcher.start()
+        self._history_patcher.start()
+        self._limiter_patcher.start()
+
+        # Seed one valid history record so we can verify failures never wipe or hide it.
+        utils.add_history_record({
+            "action": "run",
+            "playbook": "sample.yml",
+            "output": "ok: [localhost]",
+            "time": "2026-10-17T10:00:00+00:00",
+        })
+        self._db_file = utils.get_history_db_file()
+        self._record_id = utils.load_history()[0]["id"]
+
+    def tearDown(self):
+        for path in (self._data_dir, self._config_file, self._db_file):
+            if os.path.exists(path):
+                os.chmod(path, 0o755 if os.path.isdir(path) else 0o644)
+        self._config_patcher.stop()
+        self._history_patcher.stop()
+        self._limiter_patcher.stop()
+        self.shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def _fast_timeout_connect(self):
+        real_connect = self.sqlite3.connect
+
+        def _connect(path, *args, **kwargs):
+            kwargs["timeout"] = 0.05
+            return real_connect(path, *args, **kwargs)
+
+        return patch("utils.sqlite3.connect", side_effect=_connect)
+
+    def test_load_history_propagates_permission_lock_and_disk_full(self):
+        os.chmod(self._db_file, 0o000)
+        try:
+            with self.assertRaises(utils.StorageError):
+                utils.load_history()
+        finally:
+            os.chmod(self._db_file, 0o644)
+
+        lock_conn = self.sqlite3.connect(self._db_file)
+        lock_conn.execute("BEGIN EXCLUSIVE")
+        try:
+            with self._fast_timeout_connect():
+                with self.assertRaises(utils.StorageError) as ctx:
+                    utils.load_history()
+            self.assertIn("locked", str(ctx.exception).lower())
+        finally:
+            lock_conn.rollback()
+            lock_conn.close()
+
+        with patch("utils.sqlite3.connect", side_effect=OSError(self.errno.ENOSPC, "No space left on device")):
+            with self.assertRaises(utils.StorageError) as ctx:
+                utils.load_history()
+        self.assertIn("full", str(ctx.exception).lower())
+
+    def test_history_routes_surface_storage_failures_without_empty_history(self):
+        os.chmod(self._db_file, 0o000)
+        try:
+            page = self.client.get("/history/")
+            self.assertEqual(page.status_code, 500)
+            self.assertNotIn("No history yet", page.text)
+            self.assertIn("notice-danger", page.text)
+
+            export_json = self.client.get("/history/export_history?format=json")
+            self.assertEqual(export_json.status_code, 500)
+            self.assertIn("error", export_json.get_json())
+
+            export_csv = self.client.get("/history/export_history?format=csv")
+            self.assertEqual(export_csv.status_code, 500)
+            self.assertIn("error", export_csv.get_json())
+
+            delete_resp = self.client.post(f"/history/delete/{self._record_id}")
+            self.assertEqual(delete_resp.status_code, 500)
+            self.assertIn("error", delete_resp.get_json())
+        finally:
+            os.chmod(self._db_file, 0o644)
+
+    def test_import_null_output_and_disk_full_fail_without_wiping_history(self):
+        null_payload = json.dumps([
+            {"action": "run", "playbook": "bad.yml", "output": None, "time": "2026-10-17"}
+        ]).encode("utf-8")
+        resp = self.client.post(
+            "/history/import_history",
+            data={"file": (BytesIO(null_payload), "bad.json")},
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(resp.status_code, 500)
+        self.assertNotEqual(resp.get_json().get("status"), "ok")
+        self.assertIn("error", resp.get_json())
+        # Transaction rollback keeps original history intact.
+        self.assertEqual(len(utils.load_history()), 1)
+
+        valid_payload = json.dumps([
+            {"action": "run", "playbook": "good.yml", "output": "ok", "time": "2026-10-17"}
+        ]).encode("utf-8")
+        os.chmod(self._db_file, 0o444)
+        try:
+            ro_resp = self.client.post(
+                "/history/import_history",
+                data={"file": (BytesIO(valid_payload), "good.json")},
+                content_type="multipart/form-data",
+            )
+            self.assertEqual(ro_resp.status_code, 500)
+            self.assertIn("error", ro_resp.get_json())
+        finally:
+            os.chmod(self._db_file, 0o644)
+        self.assertEqual(utils.load_history()[0]["playbook"], "sample.yml")
+
+        with patch("utils.get_history_db_connection", side_effect=OSError(self.errno.ENOSPC, "No space left on device")):
+            full_resp = self.client.post(
+                "/history/import_history",
+                data={"file": (BytesIO(valid_payload), "good.json")},
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(full_resp.status_code, 500)
+        self.assertIn("error", full_resp.get_json())
+        self.assertEqual(len(utils.load_history()), 1)
+
+    def test_clear_history_failure_preserves_records_and_returns_500(self):
+        os.chmod(self._db_file, 0o444)
+        try:
+            resp = self.client.post("/settings/clear_history")
+            self.assertEqual(resp.status_code, 500)
+            self.assertIn("error", resp.get_json())
+        finally:
+            os.chmod(self._db_file, 0o644)
+        self.assertEqual(len(utils.load_history()), 1)
+
+    def test_config_routes_fail_when_save_or_read_fails(self):
+        before = open(self._config_file, "rb").read()
+        with patch("utils.os.replace", side_effect=OSError(self.errno.ENOSPC, "No space left on device")):
+            pb_resp = self.client.post(
+                "/settings/update_playbooks_dir",
+                data={"playbooks_dir": self._playbooks_dir},
+            )
+            hosts_resp = self.client.post(
+                "/settings/update_hosts_file",
+                data={"hosts_file": utils.HOSTS_FILE},
+            )
+        self.assertEqual(pb_resp.status_code, 500)
+        self.assertNotEqual(pb_resp.get_json().get("status"), "ok")
+        self.assertIn("error", pb_resp.get_json())
+        self.assertEqual(hosts_resp.status_code, 500)
+        self.assertIn("error", hosts_resp.get_json())
+        self.assertEqual(open(self._config_file, "rb").read(), before)
+
+        os.chmod(self._config_file, 0o000)
+        try:
+            settings_page = self.client.get("/settings/")
+            self.assertEqual(settings_page.status_code, 500)
+            self.assertIn("notice-danger", settings_page.text)
+            home_page = self.client.get("/")
+            self.assertEqual(home_page.status_code, 500)
+            self.assertIn("notice-danger", home_page.text)
+        finally:
+            os.chmod(self._config_file, 0o644)
+
+    def test_save_hosts_disk_full_returns_500_storage_error(self):
+        with patch("inventory.open_file", side_effect=OSError(self.errno.ENOSPC, "No space left on device")):
+            resp = self.client.post("/settings/save_hosts", data={"content": "[all]\nlocalhost\n"})
+        self.assertEqual(resp.status_code, 500)
+        data = resp.get_json()
+        self.assertIn("error", data)
+        self.assertIn("full", data["error"].lower())
+
 
 
 

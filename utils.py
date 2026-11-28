@@ -4,7 +4,9 @@
 Extracted from ``ansiblePower.py`` to keep the main module focused on
 Flask routes and application wiring.
 """
+import contextlib
 import csv
+import errno
 import json
 import logging
 import logging.handlers
@@ -16,6 +18,37 @@ import stat
 import tempfile
 import inventory
 from io import StringIO
+
+
+# =============================================================================
+# Storage errors — propagated to callers instead of being swallowed
+# =============================================================================
+
+class StorageError(Exception):
+    """A persistence operation (config, history, database) failed.
+
+    Wraps the original exception so callers can present an actionable
+    message without losing the diagnostic detail.
+    """
+
+
+def describe_storage_error(exc):
+    """Return an actionable explanation for disk, lock, or permission failures."""
+    text = str(exc)
+    lowered = text.lower()
+    if isinstance(exc, PermissionError) or getattr(exc, "errno", None) in {
+        errno.EACCES, errno.EPERM, errno.EROFS
+    } or any(token in lowered for token in ("readonly", "read-only", "permission", "unable to open database")):
+        return f"Storage permission denied or filesystem is read-only ({text}). Check file ownership and write permissions."
+    if getattr(exc, "errno", None) in {errno.ENOSPC, errno.EDQUOT} or any(
+        token in lowered for token in ("disk is full", "no space", "quota")
+    ):
+        return f"Storage disk is full ({text}). Free disk space before retrying."
+    if "locked" in lowered or "busy" in lowered:
+        return f"Storage database is locked ({text}). Wait for active operations to finish and try again."
+    if isinstance(exc, sqlite3.IntegrityError):
+        return f"Record failed database storage constraints ({text})."
+    return text or exc.__class__.__name__
 
 # =============================================================================
 # Directory / file constants
@@ -62,14 +95,18 @@ def find_ansible_playbook():
 
 def load_config():
     """Load and return the application configuration dictionary."""
-    if os.path.exists(CONFIG_FILE):
+    try:
         with open(CONFIG_FILE, "r") as f:
             try:
                 return json.load(f)
             except Exception as e:
                 logger.error("Error loading config: %s", e)
                 return {"playbooks_dir": DEFAULT_PLAYBOOKS_DIR}
-    return {"playbooks_dir": DEFAULT_PLAYBOOKS_DIR}
+    except FileNotFoundError:
+        return {"playbooks_dir": DEFAULT_PLAYBOOKS_DIR}
+    except OSError as e:
+        logger.error("Error reading config: %s", e)
+        raise StorageError(f"Could not read configuration: {describe_storage_error(e)}") from e
 
 
 def save_config(config):
@@ -88,7 +125,10 @@ def save_config(config):
         return False
     finally:
         if temporary and os.path.exists(temporary):
-            os.unlink(temporary)
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
 
 
 def get_playbooks_dir():
@@ -188,7 +228,7 @@ def get_history_db_connection():
     if history_dir and not os.path.exists(history_dir):
         os.makedirs(history_dir)
 
-    conn = sqlite3.connect(history_db_file)
+    conn = sqlite3.connect(history_db_file, timeout=5)
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -221,9 +261,14 @@ def _history_records_to_rows(history):
 
 
 def init_history_db():
-    """Initialize SQLite history storage and migrate existing JSON history."""
+    """Initialize SQLite history storage and migrate existing JSON history.
+
+    Raises :class:`StorageError` when the database cannot be opened or the
+    schema cannot be applied — callers must not silently continue with no
+    storage.
+    """
     try:
-        with get_history_db_connection() as conn:
+        with contextlib.closing(get_history_db_connection()) as conn, conn:
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS playbook_runs (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -240,21 +285,23 @@ def init_history_db():
             ).fetchone()[0]
 
             if row_count == 0 and os.path.exists(HISTORY_FILE):
-                try:
-                    with open(HISTORY_FILE, "r") as f:
+                with open(HISTORY_FILE, "r") as f:
+                    try:
                         history = json.load(f)
+                    except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                        logger.error("Error parsing history.json for migration: %s", e)
+                        history = None
 
-                    if isinstance(history, list):
-                        conn.executemany("""
-                            INSERT INTO playbook_runs
-                            (action, playbook, output, time, state, exit_code, started_at, finished_at, duration, job_id)
-                            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """, _history_records_to_rows(history))
-                        logger.info("Migrated existing history.json records to SQLite")
-                except Exception as e:
-                    logger.error("Error migrating history.json to SQLite: %s", e)
+                if isinstance(history, list):
+                    conn.executemany("""
+                        INSERT INTO playbook_runs
+                        (action, playbook, output, time, state, exit_code, started_at, finished_at, duration, job_id)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """, _history_records_to_rows(history))
+                    logger.info("Migrated existing history.json records to SQLite")
     except Exception as e:
         logger.error("Error initializing history database: %s", e)
+        raise StorageError(f"History database unavailable: {describe_storage_error(e)}") from e
 
 
 def load_history():
@@ -262,11 +309,14 @@ def load_history():
 
     Each record includes the ``id`` field so callers (e.g. the delete
     endpoint) can reference individual rows by their stable primary key.
+
+    Raises :class:`StorageError` when the database cannot be read — callers
+    must not silently serve an empty list.
     """
     try:
         init_history_db()
 
-        with get_history_db_connection() as conn:
+        with contextlib.closing(get_history_db_connection()) as conn, conn:
             rows = conn.execute("""
                 SELECT *
                 FROM playbook_runs
@@ -274,52 +324,73 @@ def load_history():
             """).fetchall()
 
         return [dict(row) for row in rows]
+    except StorageError:
+        raise
     except Exception as e:
         logger.error("Error loading history from SQLite: %s", e)
-        return []
+        raise StorageError(f"Could not read history: {describe_storage_error(e)}") from e
 
 
 def save_history(history):
-    """Replace playbook run history in SQLite with the provided records."""
+    """Replace playbook run history in SQLite with the provided records.
+
+    Raises :class:`StorageError` when the write cannot be completed —
+    callers must not report success.
+    """
     try:
         init_history_db()
 
-        with get_history_db_connection() as conn:
+        with contextlib.closing(get_history_db_connection()) as conn, conn:
             conn.execute("DELETE FROM playbook_runs")
             conn.executemany("""
                 INSERT INTO playbook_runs (action, playbook, output, time, state, exit_code, started_at, finished_at, duration, job_id)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, _history_records_to_rows(history))
+    except StorageError:
+        raise
     except Exception as e:
         logger.error("Error saving history to SQLite: %s", e)
+        raise StorageError(f"Could not save history: {describe_storage_error(e)}") from e
 
 
 def add_history_record(record):
-    """Insert a single playbook run history record into SQLite."""
+    """Insert a single playbook run history record into SQLite.
+
+    Raises :class:`StorageError` when the insert fails.
+    """
     try:
         init_history_db()
 
-        with get_history_db_connection() as conn:
+        with contextlib.closing(get_history_db_connection()) as conn, conn:
             conn.execute("""
                 INSERT INTO playbook_runs (action, playbook, output, time, state, exit_code, started_at, finished_at, duration, job_id)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, _history_records_to_rows([record])[0])
+    except StorageError:
+        raise
     except Exception as e:
         logger.error("Error adding history record to SQLite: %s", e)
+        raise StorageError(f"Could not add history record: {describe_storage_error(e)}") from e
 
 
 def delete_history_record(record_id):
     """Delete a single history record by its primary-key *record_id*.
 
-    Returns ``True`` if exactly one row was deleted, ``False`` otherwise.
+    Returns ``True`` if exactly one row was deleted, ``False`` if the
+    record was not found.
+
+    Raises :class:`StorageError` on database failures so callers never
+    mistake a storage error for "not found".
     """
     try:
         init_history_db()
-        with get_history_db_connection() as conn:
+        with contextlib.closing(get_history_db_connection()) as conn, conn:
             cursor = conn.execute(
                 "DELETE FROM playbook_runs WHERE id = ?", (record_id,)
             )
             return cursor.rowcount == 1
+    except StorageError:
+        raise
     except Exception as e:
         logger.error("Error deleting history record %s from SQLite: %s", record_id, e)
-        return False
+        raise StorageError(f"Could not delete history record: {describe_storage_error(e)}") from e

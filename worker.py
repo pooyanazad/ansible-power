@@ -51,9 +51,14 @@ def run_command(command, descriptors, timeout, *, logfile=None, on_start=None,
                        ANSIBLE_INVENTORY_ANY_UNPARSED_IS_FAILED="true")
     with ExitStack() as stack:
         if logfile:
-            fd = os.open(logfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-            output_file = stack.enter_context(os.fdopen(fd, "wb"))
-            reader = stack.enter_context(open(logfile, "rb"))
+            try:
+                fd = os.open(logfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+                output_file = stack.enter_context(os.fdopen(fd, "wb"))
+                reader = stack.enter_context(open(logfile, "rb"))
+            except OSError as exc:
+                raise RunBlocked(
+                    f"Run blocked before execution: could not open job log ({utils.describe_storage_error(exc)})"
+                ) from exc
         else:
             output_file = stack.enter_context(tempfile.TemporaryFile())
             reader = output_file
@@ -168,16 +173,30 @@ def run_one(database, binary, timeout=300, stopping=None):
         if reason:
             state, output = reason, "Run stopped before a local process was started."
         else:
+            jobs.reserve_storage(database, job["id"])
             state, output, exit_code = execute(job, binary, timeout)
     except RunLaunchError as exc:
         state, output = "launch_error", str(exc)
-    except RunBlocked as exc:
+    except (RunBlocked, utils.StorageError) as exc:
         state, output = "blocked", str(exc)
     except Exception:
         # A process may already have started; never claim it is safe to retry.
         utils.logger.exception("Run %s has an uncertain outcome", job["id"])
-        state, output = "uncertain", jobs.read_log(database, job["id"]) + "\nRunner could not confirm the result. Check the affected hosts before acknowledging this run."
-    jobs.finish(database, job["id"], state, output.strip() or "No output produced.", exit_code)
+        try:
+            logged = jobs.read_log(database, job["id"])
+        except OSError:
+            logged = ""
+        state, output = "uncertain", logged + "\nRunner could not confirm the result. Check the affected hosts before acknowledging this run."
+    output_text = output.strip() or "No output produced."
+    try:
+        jobs.finish(database, job["id"], state, output_text, exit_code)
+    except utils.StorageError as exc:
+        utils.logger.exception(
+            "Finalization failed for job %s (observed_state=%s, exit_code=%s): %s",
+            job["id"], state, exit_code, exc)
+        jobs.record_finalization_failure(
+            database, job["id"], state, exit_code, output_text, str(exc)
+        )
     return True
 
 
@@ -196,8 +215,12 @@ def serve(database, binary, concurrency=1, timeout=300):
 
         def consume():
             while not stopping.is_set():
-                if not run_one(database, binary, timeout, stopping):
-                    stopping.wait(0.5)
+                try:
+                    if not run_one(database, binary, timeout, stopping):
+                        stopping.wait(0.5)
+                except utils.StorageError as exc:
+                    utils.logger.error("Worker queue access failed: %s", exc)
+                    stopping.wait(1.0)
 
         with ThreadPoolExecutor(max_workers=concurrency) as pool:
             futures = [pool.submit(consume) for _ in range(concurrency)]

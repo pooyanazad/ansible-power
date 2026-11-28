@@ -13,9 +13,17 @@
     <section class="panel" aria-labelledby="history-heading">
         <header class="panel-heading">
             <h2 id="history-heading">Run records</h2>
-            {% if history %}<span class="count">{{ history|length }}</span>{% endif %}
+            {% if history is none %}
+        <div class="panel-body">
+            <p class="notice notice-danger" role="alert">{{ storage_error or 'Could not read history storage. Check disk space, database locks, and file permissions, then reload.' }}</p>
+        </div>
+        {% elif history %}<span class="count">{{ history|length }}</span>{% endif %}
         </header>
-        {% if history %}
+        {% if history is none %}
+        <div class="panel-body">
+            <p class="notice notice-danger" role="alert">{{ storage_error or 'Could not read history storage. Check disk space, database locks, and file permissions, then reload.' }}</p>
+        </div>
+        {% elif history %}
         <div class="filters">
             <div class="field">
                 <label for="history-search">Find a run</label>

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """ansible-power — Lightweight web interface for managing Ansible playbooks."""
+import csv
+import errno
+import json
 import os
 import re
-import json
 import psutil
-import csv
 from datetime import timedelta
 import click
 import auth
@@ -28,6 +29,8 @@ from utils import (
     HISTORY_FILE,
     MAX_IMPORT_HISTORY_RECORDS,
     HISTORY_FIELDS,
+    StorageError,
+    describe_storage_error,
     logger,
     load_config,
     save_config,
@@ -182,28 +185,43 @@ def health():
 
 @main_bp.route("/")
 def homepage():
-    playbooks_dir = get_playbooks_dir()
     error = None
     prompt_for_dir = False
-
-    if not os.path.exists(playbooks_dir):
-        prompt_for_dir = True
-        playbooks = []
-    elif not (os.access(playbooks_dir, os.R_OK) and os.access(playbooks_dir, os.W_OK)):
-        error = (f"Insufficient permissions for the playbooks directory '{playbooks_dir}'. "
-                 "Ensure the directory is readable and writable by the current user.")
-        playbooks = []
+    playbooks = []
+    status_code = 200
+    try:
+        playbooks_dir = get_playbooks_dir()
+    except StorageError as e:
+        logger.error("Homepage config failure: %s", e)
+        playbooks_dir = DEFAULT_PLAYBOOKS_DIR
+        error = str(e)
+        status_code = 500
     else:
-        try:
-            playbooks = [f for f in os.listdir(playbooks_dir)
-                         if f.endswith('.yml') or f.endswith('.yaml')]
-        except Exception as e:
-            logger.exception("Error listing playbooks: %s", e)
-            playbooks = []
-            error = "An error occurred while accessing the playbooks directory."
+        if not os.path.exists(playbooks_dir):
+            prompt_for_dir = True
+        elif not (os.access(playbooks_dir, os.R_OK) and os.access(playbooks_dir, os.W_OK)):
+            error = (f"Insufficient permissions for the playbooks directory '{playbooks_dir}'. "
+                     "Ensure the directory is readable and writable by the current user.")
+        else:
+            try:
+                playbooks = [f for f in os.listdir(playbooks_dir)
+                             if f.endswith('.yml') or f.endswith('.yaml')]
+            except Exception as e:
+                logger.exception("Error listing playbooks: %s", e)
+                error = "An error occurred while accessing the playbooks directory."
 
-    return render_template("index.html", playbooks=playbooks, jobs=jobs.recent(),
-                           error=error, prompt_for_dir=prompt_for_dir, playbooks_dir=playbooks_dir)
+    jobs_error = None
+    try:
+        recent_jobs = jobs.recent()
+    except StorageError as e:
+        logger.error("Homepage recent runs storage failure: %s", e)
+        recent_jobs = None
+        jobs_error = str(e)
+        status_code = 500
+
+    return render_template("index.html", playbooks=playbooks, jobs=recent_jobs,
+                           jobs_error=jobs_error, error=error,
+                           prompt_for_dir=prompt_for_dir, playbooks_dir=playbooks_dir), status_code
 
 @main_bp.route("/run_playbook", methods=["POST"])
 @limiter.limit("5 per minute")
@@ -213,7 +231,11 @@ def run_playbook():
         logger.error("No playbook specified in run_playbook")
         return jsonify({"error": "No playbook specified"}), 400
 
-    playbook_path, err = _validate_playbook_path(playbook_name)
+    try:
+        playbook_path, err = _validate_playbook_path(playbook_name)
+    except StorageError as exc:
+        logger.error("Storage failure validating playbook %s: %s", playbook_name, exc)
+        return jsonify({"error": str(exc)}), 500
     if err:
         return err
 
@@ -234,6 +256,9 @@ def run_playbook():
                 inventory.inspect_snapshot(snapshot)
                 with open(snapshot, "rb") as source:
                     spec.update(inventory_path=hosts_file, inventory_digest=jobs.digest(source.read()))
+    except StorageError as exc:
+        logger.error("Storage failure preparing playbook %s: %s", playbook_name, exc)
+        return jsonify({"error": str(exc)}), 500
     except (ValueError, OSError) as e:
         return _inventory_error(e)
     try:
@@ -242,6 +267,9 @@ def run_playbook():
         return jsonify({"error": str(exc)}), 409
     except jobs.QueueFull as exc:
         return jsonify({"error": str(exc)}), 503
+    except StorageError as exc:
+        logger.error("Storage failure enqueuing playbook %s: %s", playbook_name, exc)
+        return jsonify({"error": str(exc)}), 500
     job_url = url_for("main.job_page", job_id=job["id"])
     response = jsonify({**job, "job_id": job["id"], "url": job_url,
                         "status_url": url_for("main.job_status", job_id=job["id"]),
@@ -252,7 +280,11 @@ def run_playbook():
 
 @main_bp.route("/jobs/<job_id>")
 def job_page(job_id):
-    job = jobs.get(job_id)
+    try:
+        job = jobs.get(job_id)
+    except StorageError as exc:
+        logger.error("Storage failure loading job %s: %s", job_id, exc)
+        return render_template("errors/500.html", error_message=str(exc)), 500
     if not job:
         return jsonify({"error": "Job not found"}), 404
     return render_template("job.html", job=job)
@@ -261,7 +293,11 @@ def job_page(job_id):
 @main_bp.route("/jobs/<job_id>/status")
 @limiter.exempt
 def job_status(job_id):
-    job = jobs.get(job_id)
+    try:
+        job = jobs.get(job_id)
+    except StorageError as exc:
+        logger.error("Storage failure reading status for job %s: %s", job_id, exc)
+        return jsonify({"error": str(exc)}), 500
     if not job:
         return jsonify({"error": "Job not found"}), 404
     if job["state"] == "blocked":
@@ -271,7 +307,11 @@ def job_status(job_id):
 
 @main_bp.route("/jobs/<job_id>/cancel", methods=["POST"])
 def cancel_job(job_id):
-    result = jobs.cancel(job_id)
+    try:
+        result = jobs.cancel(job_id)
+    except StorageError as exc:
+        logger.error("Storage failure canceling job %s: %s", job_id, exc)
+        return jsonify({"error": str(exc)}), 500
     if result is None:
         return jsonify({"error": "Job not found"}), 404
     if result is False:
@@ -283,7 +323,12 @@ def cancel_job(job_id):
 def acknowledge_job(job_id):
     if request.form.get("hosts_checked") != "yes":
         return jsonify({"error": "Check the affected hosts before acknowledging an uncertain run"}), 400
-    if not jobs.acknowledge(job_id):
+    try:
+        acknowledged = jobs.acknowledge(job_id)
+    except StorageError as exc:
+        logger.error("Storage failure acknowledging job %s: %s", job_id, exc)
+        return jsonify({"error": str(exc)}), 500
+    if not acknowledged:
         return jsonify({"error": "Job is not awaiting review"}), 409
     return redirect(url_for("main.job_page", job_id=job_id))
 
@@ -294,7 +339,11 @@ def show_playbook():
         logger.error("No playbook specified in show_playbook")
         return jsonify({"error": "No playbook specified"}), 400
 
-    playbook_path, err = _validate_playbook_path(playbook_name)
+    try:
+        playbook_path, err = _validate_playbook_path(playbook_name)
+    except StorageError as exc:
+        logger.error("Storage failure reading playbook config for %s: %s", playbook_name, exc)
+        return jsonify({"error": str(exc)}), 500
     if err:
         return err
 
@@ -309,14 +358,24 @@ def show_playbook():
 
 @history_bp.route("/")
 def history():
-    history_data = load_history()
-    return render_template("history.html", history=history_data)
+    storage_error = None
+    try:
+        history_data = load_history()
+    except StorageError as e:
+        logger.error("History page storage failure: %s", e)
+        history_data = None
+        storage_error = str(e)
+    return render_template("history.html", history=history_data, storage_error=storage_error), (500 if storage_error else 200)
 
 
 @history_bp.route("/delete/<int:record_id>", methods=["POST"])
 def delete_history(record_id):
     """Delete a single history entry by its database primary key."""
-    deleted = delete_history_record(record_id)
+    try:
+        deleted = delete_history_record(record_id)
+    except StorageError as e:
+        logger.error("Storage failure deleting history record id=%s: %s", record_id, e)
+        return jsonify({"error": str(e)}), 500
     if deleted:
         logger.info("Deleted history record id=%s", record_id)
         return jsonify({"status": "ok", "message": "History entry deleted."})
@@ -325,10 +384,18 @@ def delete_history(record_id):
 
 @settings_bp.route("/")
 def settings():
-    config = load_config()
-    playbooks_dir = config.get("playbooks_dir", DEFAULT_PLAYBOOKS_DIR)
-    hosts_file = config.get("hosts_file", HOSTS_FILE)
-    return render_template("settings.html", playbooks_dir=playbooks_dir, hosts_file=hosts_file)
+    config_error = None
+    try:
+        config = load_config()
+        playbooks_dir = config.get("playbooks_dir", DEFAULT_PLAYBOOKS_DIR)
+        hosts_file = config.get("hosts_file", HOSTS_FILE)
+    except StorageError as e:
+        logger.error("Settings page config read failure: %s", e)
+        playbooks_dir = DEFAULT_PLAYBOOKS_DIR
+        hosts_file = HOSTS_FILE
+        config_error = str(e)
+    return render_template("settings.html", playbooks_dir=playbooks_dir, hosts_file=hosts_file,
+                           config_error=config_error), (500 if config_error else 200)
 
 @settings_bp.route("/update_playbooks_dir", methods=["POST"])
 def update_playbooks_dir():
@@ -359,9 +426,17 @@ def update_playbooks_dir():
         logger.warning("Rejected playbooks_dir that is not an existing directory: %s", new_dir)
         return jsonify({"error": "Playbooks directory must be an existing directory"}), 400
 
-    config = load_config()
+    try:
+        config = load_config()
+    except StorageError as e:
+        return jsonify({"error": str(e)}), 500
     config["playbooks_dir"] = new_dir
-    save_config(config)
+    try:
+        saved = save_config(config)
+    except (StorageError, OSError) as e:
+        return jsonify({"error": f"Could not save playbooks directory configuration: {describe_storage_error(e)}"}), 500
+    if not saved:
+        return jsonify({"error": "Could not save playbooks directory configuration; check disk space and file permissions."}), 500
     logger.info("Updated playbooks directory to: %s", new_dir)
     return jsonify({"status": "ok", "message": "Playbooks directory updated successfully"})
 
@@ -378,10 +453,17 @@ def update_hosts_file():
     except (ValueError, OSError):
         return jsonify({"error": "Select an existing regular file inside the dedicated inventory directory"}), 400
     
-    config = load_config()
+    try:
+        config = load_config()
+    except StorageError as e:
+        return jsonify({"error": str(e)}), 500
     config["hosts_file"] = canonical
-    if not save_config(config):
-        return jsonify({"error": "Could not save inventory configuration"}), 500
+    try:
+        saved = save_config(config)
+    except (StorageError, OSError) as e:
+        return jsonify({"error": f"Could not save inventory configuration: {describe_storage_error(e)}"}), 500
+    if not saved:
+        return jsonify({"error": "Could not save inventory configuration; check disk space and file permissions."}), 500
     logger.info("Updated hosts file path to: %s", new_hosts_file)
     return jsonify({"status": "ok", "message": "Hosts file path updated successfully"})
 
@@ -399,6 +481,8 @@ def get_hosts():
             content = f.read()
         logger.info("Hosts file read successfully")
         return jsonify({"content": content})
+    except StorageError as e:
+        return jsonify({"error": str(e)}), 500
     except (ValueError, OSError) as e:
         return _inventory_error(e)
     except Exception as e:
@@ -420,6 +504,8 @@ def save_hosts():
             f.write(new_content)
         logger.info("Hosts file saved successfully")
         return jsonify({"status": "ok", "message": "Hosts file saved successfully."})
+    except StorageError as e:
+        return jsonify({"error": str(e)}), 500
     except (ValueError, OSError) as e:
         return _inventory_error(e)
     except Exception as e:
@@ -435,6 +521,11 @@ def _inventory_error(error):
         return jsonify({"error": "Inventory file not found; check the path in settings", "repair": repair}), 404
     if isinstance(error, PermissionError):
         return jsonify({"error": "Inventory permission denied; restore read access in Settings", "repair": repair}), 403
+    if isinstance(error, OSError) and getattr(error, "errno", None) in {
+        errno.ENOSPC, errno.EDQUOT, errno.EIO, errno.EROFS
+    }:
+        logger.error("Inventory storage failure: %s", error)
+        return jsonify({"error": f"Could not access inventory storage: {describe_storage_error(error)}"}), 500
     logger.warning("Rejected unsafe inventory: %s", error)
     return jsonify({"error": "Invalid inventory path; select a regular file inside the dedicated inventory directory", "repair": repair}), 400
 
@@ -456,6 +547,9 @@ def clear_history():
         save_history([])
         logger.info("History cleared")
         return jsonify({"status": "ok", "message": "History cleared successfully."})
+    except StorageError as e:
+        logger.error("Storage failure clearing history: %s", e)
+        return jsonify({"error": str(e)}), 500
     except Exception as e:
         logger.exception("Error clearing history")
         return jsonify({"error": "Error clearing history"}), 500
@@ -469,7 +563,11 @@ def clear_history():
 @history_bp.route("/export_history")
 def export_history():
     export_format = request.args.get("format", "json")
-    history_data = load_history()
+    try:
+        history_data = load_history()
+    except StorageError as e:
+        logger.error("Storage failure during history export: %s", e)
+        return jsonify({"error": str(e)}), 500
     if export_format == "csv":
         si = StringIO()
         cw = csv.writer(si)
@@ -534,6 +632,9 @@ def import_history():
         save_history(data)
         logger.info("History imported from %s", file.filename)
         return jsonify({"status": "ok", "message": "History imported successfully."})
+    except StorageError as e:
+        logger.error("Storage failure importing history: %s", e)
+        return jsonify({"error": str(e)}), 500
     except Exception as e:
         logger.exception("Error importing history")
         return jsonify({"error": "Error processing file: " + str(e)}), 500
@@ -620,9 +721,13 @@ def _ensure_dirs():
         sample_playbook = os.path.join(DEFAULT_PLAYBOOKS_DIR, "sample.yml")
         with open(sample_playbook, "w") as f:
             f.write("---\n# Sample Ansible Playbook\n- name: Sample playbook\n  hosts: all\n  tasks:\n    - name: Print hello message\n      debug:\n        msg: \"Hello from ansible-power!\"\n")
-    init_history_db()
+    try:
+        init_history_db()
+    except StorageError as e:
+        logger.error("History database setup failed during startup: %s", e)
     if not os.path.exists(CONFIG_FILE):
-        save_config({"playbooks_dir": DEFAULT_PLAYBOOKS_DIR})
+        if not save_config({"playbooks_dir": DEFAULT_PLAYBOOKS_DIR}):
+            logger.error("Initial configuration save failed during startup")
     try:
         init_inventory()
     except (ValueError, OSError) as e:
