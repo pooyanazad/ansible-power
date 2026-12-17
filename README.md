@@ -7,9 +7,29 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT license"></a>
 </p>
 
-<p align="center">
-  <img src="docs/images/ansible-power-banner.svg" alt="Ansible playbook and inventory feeding a successful run with a recap for two hosts" width="960">
-</p>
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/playbooks-dark.png">
+  <img src="docs/images/playbooks-light.png" alt="The Playbooks page with a Run button for each playbook, an inventory selector, and recent run results" width="960">
+</picture>
+
+## Why I built this
+
+It all started with my brother.
+
+He's a DevOps engineer. He wanted his front office team to be able to run a few
+Ansible playbooks from a specific folder without giving everyone shell access to
+the servers. Ansible Tower felt like a lot to pay for just to do that.
+
+So I built him a little web interface. Pick a playbook, click **Run**, and
+see what happens. That was pretty much it.
+
+I put it on GitHub, and to my surprise, other people found it useful too.
+That gave me a reason to keep working on it.
+
+It's grown quite a bit since then, but I still want to keep it simple enough
+that my brother would use it.
+
+## Features
 
 - Browse and run the playbooks in your existing Ansible project.
 - Follow live output, cancel runs, and review recorded outcomes in History.
@@ -65,15 +85,9 @@ requests and the runner executes queued playbooks using `ansible-playbook`.
 3. On **Playbooks**, choose an execution target, click **Run**, and confirm.
    Open the run page to follow output. You can return to it under **Recent runs**.
 
-To try the bundled `sample.yml` without remote hosts, choose **Local — this control node**.
+To try the bundled `sample.yml` without remote hosts, choose **Local** to run on this control node.
 Local mode runs inside the container when using Docker. For **Configured inventory**,
 a missing, invalid, or empty inventory blocks the run until you fix it in Settings.
-
-## Screenshots
-
-| Light mode | Dark mode |
-| --- | --- |
-| ![Playbooks and recent runs in light mode](docs/images/playbooks-light.png) | ![Playbooks and recent runs in dark mode](docs/images/playbooks-dark.png) |
 
 ## Operations and development
 
