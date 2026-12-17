@@ -9,6 +9,7 @@ from unittest.mock import patch
 import pytest
 
 import jobs
+import process_control
 import utils
 import worker
 
@@ -147,14 +148,28 @@ def test_real_process_result_and_history(spec, exit_code, expected):
 
 
 def test_timeout_kills_descendants(tmp_path):
-    marker = tmp_path / "child-survived"
-    child = f"import time,pathlib; time.sleep(0.7); pathlib.Path({str(marker)!r}).touch()"
-    script = f"import subprocess,sys,time; subprocess.Popen([sys.executable, '-c', {child!r}]); print('started', flush=True); time.sleep(10)"
-    state, output, exit_code = worker.run_command([sys.executable, "-c", script], (), 0.2)
+    log = tmp_path / "run.log"
+    owners = []
+    child = "import time; print('started', flush=True); time.sleep(60)"
+    script = ("import subprocess,sys; "
+              f"subprocess.run([sys.executable, '-c', {child!r}])")
+
+    # Advance only the worker's deadline clock once the descendant is running.
+    # Real time still bounds startup if the child never reports readiness.
+    timeout = 10
+
+    def now():
+        return time.monotonic() + (timeout if b"started" in log.read_bytes() else 0)
+
+    with patch.object(worker, "time", wraps=time) as clock:
+        clock.monotonic.side_effect = now
+        state, output, _ = worker.run_command(
+            [sys.executable, "-c", script], (), timeout, logfile=log, on_start=owners.append
+        )
+
     assert state == "timed_out"
     assert "started" in output and "timed out" in output
-    time.sleep(0.8)
-    assert not marker.exists()
+    assert not process_control.group_alive(owners[0])
 
 
 def test_missing_job(flask_client):
