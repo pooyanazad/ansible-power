@@ -131,13 +131,22 @@ stderr_logfile={tmp_path}/runner-errors.log
 
             # Recycle both HTTP workers while the separate runner keeps working.
             master = psutil.Process(int((tmp_path / "web.pid").read_text()))
-            original_workers = {process.pid for process in master.children()}
+            original_workers = master.children()
             assert len(original_workers) == 2
-            for process in master.children():
+
+            def worker_replaced(pid):
+                workers = master.children()
+                return len(workers) == 2 and all(process.pid != pid for process in workers)
+
+            # Wait for each replacement before killing the next original worker.
+            for process in original_workers:
                 process.kill()
-            eventually(lambda: len(master.children()) == 2 and not original_workers.intersection(
-                process.pid for process in master.children()))
-            eventually(ready)
+                eventually(lambda: worker_replaced(process.pid))
+                eventually(ready)
+                assert status(first)["state"] == "running"
+
+            assert not {process.pid for process in original_workers}.intersection(
+                process.pid for process in master.children())
             assert status(first)["state"] == "running"
 
             deadline = time.monotonic() + 140
@@ -166,6 +175,13 @@ stderr_logfile={tmp_path}/runner-errors.log
             assert starts.read_text().splitlines().count("crash.yml") == 1
             assert status(crashing)["state"] == "interrupted"
             assert client.get(base + "/health", timeout=2).status_code == 200
+        except AssertionError as exc:
+            pytest_logs = []
+            for name in ("supervisor.log", "web-errors.log", "runner-errors.log"):
+                path = tmp_path / name
+                if path.exists():
+                    pytest_logs.append(f"{name}:\n{path.read_text(errors='replace')}")
+            raise AssertionError(f"{exc}\n" + "\n".join(pytest_logs)) from exc
         finally:
             client.close()
             for process in descendants:

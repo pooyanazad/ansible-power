@@ -21,6 +21,15 @@ python -m pytest tests/ -v
 Use `make run` and `make worker` in separate terminals to work on the app locally.
 For changes to deployment, verify startup with Docker Compose as well. [Quick start](README.md#quick-start)
 
+## Use of AI
+
+AI-assisted coding is welcome. If you use an AI assistant to write code, include
+`assisted by LLM` in the commit message. Review and test the code yourself before
+submitting it.
+
+Write commit messages and pull request titles and descriptions in your own words,
+without using AI to generate them.
+
 ## Open a pull request
 
 Use the pull request template. Link the issue, describe what changed, and report
